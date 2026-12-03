@@ -1,0 +1,18 @@
+[Unit]
+Description=Page météo Wunderground (serveur local)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=www-data
+ExecStart=/usr/bin/python3 /opt/meteo/meteo.py --serve
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+CacheDirectory=meteo
+CacheDirectoryMode=0755
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
