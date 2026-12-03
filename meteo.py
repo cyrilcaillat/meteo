@@ -7,7 +7,6 @@ La station par défaut, les unités, le port et la durée du cache se règlent d
 """
 import argparse
 import configparser
-import datetime
 import html
 import os
 import re
@@ -62,90 +61,15 @@ def fetch(station, units):
     day = (get("v2/pws/dailysummary/1day", **pws) or {}).get("summaries", [None])[0]
 
     # Prévisions et conditions : facultatives, la page reste utilisable sans elles.
-    try:
-        wx = fetch_forecast(obs["lat"], obs["lon"], units)
-    except (requests.RequestException, KeyError, ValueError, IndexError):
-        wx = {}
+    geo = dict(geocode=f"{obs['lat']},{obs['lon']}", language="fr-FR")
+    wx = {}
+    for name, path in (("forecast", "v3/wx/forecast/daily/15day"),
+                       ("current", "v3/wx/observations/current")):
+        try:
+            wx[name] = get(path, **geo)
+        except requests.RequestException:
+            wx[name] = None
     return obs, day, wx
-
-
-WMO = {
-    0: ("Ciel dégagé", "☀️", "🌙"), 1: ("Plutôt dégagé", "🌤️", "🌙"), 2: ("Partiellement nuageux", "⛅", "☁️"),
-    3: ("Couvert", "☁️", "☁️"), 45: ("Brouillard", "🌫️", "🌫️"), 48: ("Brouillard givrant", "🌫️", "🌫️"),
-    51: ("Bruine légère", "🌦️", "🌧️"), 53: ("Bruine", "🌦️", "🌧️"), 55: ("Bruine dense", "🌧️", "🌧️"),
-    56: ("Bruine verglaçante", "🌧️", "🌧️"), 57: ("Bruine verglaçante dense", "🌧️", "🌧️"),
-    61: ("Pluie faible", "🌧️", "🌧️"), 63: ("Pluie", "🌧️", "🌧️"), 65: ("Pluie forte", "🌧️", "🌧️"),
-    66: ("Pluie verglaçante", "🌧️", "🌧️"), 67: ("Pluie verglaçante forte", "🌧️", "🌧️"),
-    71: ("Neige faible", "🌨️", "🌨️"), 73: ("Neige", "❄️", "❄️"), 75: ("Neige forte", "❄️", "❄️"),
-    77: ("Grains de neige", "🌨️", "🌨️"), 80: ("Averses faibles", "🌦️", "🌧️"), 81: ("Averses", "🌧️", "🌧️"),
-    82: ("Averses violentes", "🌧️", "🌧️"), 85: ("Averses de neige", "🌨️", "🌨️"),
-    86: ("Fortes averses de neige", "❄️", "❄️"), 95: ("Orage", "⛈️", "⛈️"),
-    96: ("Orage avec grêle", "⛈️", "⛈️"), 99: ("Orage violent avec grêle", "⛈️", "⛈️"),
-}
-DAYS = ["lun", "mar", "mer", "jeu", "ven", "sam", "dim"]
-MOON = ["Nouvelle lune", "Premier croissant", "Premier quartier", "Lune gibbeuse croissante",
-        "Pleine lune", "Lune gibbeuse décroissante", "Dernier quartier", "Dernier croissant"]
-HPA_PER_INHG = 33.8639
-
-
-def moon_phase(date):
-    """Phase lunaire approchée (cycle synodique de 29,53 jours depuis la nouvelle lune du 6 janvier 2000)."""
-    age = (date.toordinal() - datetime.date(2000, 1, 6).toordinal()) % 29.530588
-    return MOON[int(age / 29.530588 * 8 + 0.5) % 8]
-
-
-def fetch_forecast(lat, lon, units):
-    """Prévisions sur 16 jours et conditions actuelles via Open-Meteo (modèles choisis par best_match)."""
-    imperial = units == "e"
-    r = requests.get("https://api.open-meteo.com/v1/forecast", headers=HEADERS, timeout=20, params=dict(
-        latitude=lat, longitude=lon, timezone="auto", forecast_days=16, past_days=1,
-        temperature_unit="fahrenheit" if imperial else "celsius",
-        precipitation_unit="inch" if imperial else "mm",
-        current="weather_code,is_day,apparent_temperature",
-        hourly="pressure_msl,precipitation",
-        daily="weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset"))
-    r.raise_for_status()
-    j = r.json()
-
-    # Les listes quotidiennes commencent hier (past_days=1) : on les recale sur aujourd'hui.
-    daily = {k: v[1:] for k, v in j["daily"].items()}
-    times = daily["time"]
-    fc = dict(
-        dayOfWeek=[DAYS[datetime.date.fromisoformat(t).weekday()] for t in times],
-        validTimeLocal=times,
-        weatherCode=daily["weather_code"],
-        temperatureMax=daily["temperature_2m_max"],
-        temperatureMin=daily["temperature_2m_min"],
-        precipChance=daily["precipitation_probability_max"],
-        sunriseTimeLocal=daily["sunrise"],
-        sunsetTimeLocal=daily["sunset"],
-        moonPhase=[moon_phase(datetime.date.fromisoformat(t)) for t in times],
-    )
-
-    cur = j["current"]
-    code, night = cur["weather_code"], not cur.get("is_day", 1)
-    label = WMO.get(code, ("", "🌡️", "🌡️"))[0]
-
-    # Pression et pluie du modèle autour de l'heure courante (hourly commence hier à 00:00).
-    hourly = j["hourly"]
-    now = hourly["time"].index(cur["time"][:13] + ":00")
-    pressure, precip = hourly["pressure_msl"], hourly["precipitation"]
-    change = pressure[now] - pressure[now - 3] if now >= 3 and None not in (pressure[now], pressure[now - 3]) else None
-    tendency = None if change is None else 1 if change >= 1 else 3 if change <= -1 else 2
-    rain24 = sum(x or 0 for x in precip[max(0, now - 23):now + 1])
-    if change is not None and imperial:
-        change /= HPA_PER_INHG
-
-    summary = f"Aujourd'hui : {WMO.get(fc['weatherCode'][0], ('',))[0].lower()}, " \
-              f"max {fc['temperatureMax'][0]:.0f}°, min {fc['temperatureMin'][0]:.0f}°"
-    if fc["precipChance"][0] is not None:
-        summary += f", risque de pluie {fc['precipChance'][0]} %"
-    fc["narrative"] = [summary + "."]
-
-    return dict(forecast=fc, current=dict(
-        wxPhraseLong=label, weatherCode=code, night=night,
-        temperatureFeelsLike=cur.get("apparent_temperature"),
-        pressureChange=change, pressureTendencyCode=tendency, precip24Hour=rain24))
 
 
 def c(text, color, bold=False):
@@ -270,9 +194,32 @@ def render(obs, day, station, units):
 # ---------------------------------------------------------------- page HTML
 
 def weather_icon(code, night=False):
-    """Pictogramme pour un code météo WMO."""
-    entry = WMO.get(code)
-    return "🌡️" if entry is None else entry[2 if night else 1]
+    """Pictogramme pour un iconCode weather.com."""
+    if code is None:
+        return "🌡️"
+    if code in (3, 4, 37, 38, 47):
+        return "⛈️"
+    if code in (13, 14, 15, 16, 41, 42, 43, 46):
+        return "❄️"
+    if code in (5, 6, 7, 8, 10, 18, 35):
+        return "🌨️"
+    if code in (9, 11, 12, 40, 45):
+        return "🌧️"
+    if code in (39, 45):
+        return "🌦️"
+    if code in (19, 20, 21, 22):
+        return "🌫️"
+    if code in (23, 24):
+        return "💨"
+    if code in (26, 27):
+        return "☁️"
+    if code in (28, 29, 30):
+        return "🌙" if code == 29 else "⛅"
+    if code in (31, 33):
+        return "🌙"
+    if code in (32, 34, 36):
+        return "☀️"
+    return "🌤️"
 
 
 def temp_hex(t, unit):
@@ -364,6 +311,7 @@ def render_html(obs, day, wx, station, units):
     d = (day or {}).get(key, {})
     fc = (wx or {}).get("forecast") or {}
     cc = (wx or {}).get("current") or {}
+    dp = (fc.get("daypart") or [{}])[0]
     e = html.escape
 
     temp = m.get("temp")
@@ -374,8 +322,8 @@ def render_html(obs, day, wx, station, units):
         feels = m.get("windChill") if (m.get("windChill") or temp) < temp else m.get("heatIndex", temp)
 
     phrase = cc.get("wxPhraseLong") or ""
-    narrative = (fc.get("narrative") or [""])[0]
-    icon = weather_icon(cc.get("weatherCode"), cc.get("night", False))
+    narrative = (dp.get("narrative") or [None])[0] or (fc.get("narrative") or [""])[0]
+    icon = weather_icon(cc.get("iconCode"))
 
     lo = (fc.get("temperatureMin") or [None])[0]
     hi = (fc.get("temperatureMax") or [None])[0]
@@ -418,7 +366,9 @@ def render_html(obs, day, wx, station, units):
 
     days = []
     for i, name in enumerate(fc.get("dayOfWeek") or []):
-        icode, chance = fc["weatherCode"][i], fc["precipChance"][i]
+        parts = [(fc["daypart"][0].get(k) or [None] * 30)[2 * i:2 * i + 2] for k in ("iconCode", "precipChance")]
+        icode = parts[0][0] if parts[0][0] is not None else parts[0][1]
+        chance = max([x for x in parts[1] if x is not None], default=None)
         tmax, tmin = fc["temperatureMax"][i], fc["temperatureMin"][i]
         dt = fc["validTimeLocal"][i][:10]
         days.append(
@@ -488,7 +438,7 @@ background:#7bc043;box-shadow:0 0 0 4px #dff0d0;vertical-align:middle;margin:0 6
 <div class="range"><div class="lh"><span>MIN {num(lo, '{:.0f}')}°</span><span>MAX {num(hi, '{:.0f}')}°</span></div>
 <div class="bar"><i style="left:{pos:.0f}%"></i></div></div></div>
 <div class="tiles">{''.join(tiles)}</div></div>
-<div class="fc"><h3>PRÉVISIONS 16 JOURS</h3><div class="days">{''.join(days)}</div></div>
+<div class="fc"><h3>PRÉVISIONS 15 JOURS</h3><div class="days">{''.join(days)}</div></div>
 <div class="sun">{sun}</div>
 <script>
 const t0={epoch}*1000;
