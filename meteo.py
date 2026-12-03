@@ -69,7 +69,35 @@ def fetch(station, units):
             wx[name] = get(path, **geo)
         except requests.RequestException:
             wx[name] = None
+    try:
+        wx["air"] = fetch_air(obs["lat"], obs["lon"])
+    except (requests.RequestException, KeyError, ValueError):
+        wx["air"] = None
     return obs, day, wx
+
+
+# Indice européen (EAQI) : bornes hautes, libellé, couleur officielle.
+EAQI = [(20, "Bon", "#50f0e6"), (40, "Correct", "#50ccaa"), (60, "Moyen", "#f0e641"),
+        (80, "Médiocre", "#ff5050"), (100, "Mauvais", "#960032"), (10**6, "Très mauvais", "#7d2181")]
+
+
+def fetch_air(lat, lon):
+    """Qualité de l'air modélisée (CAMS Europe) via Open-Meteo ; None si indisponible."""
+    r = requests.get("https://air-quality-api.open-meteo.com/v1/air-quality", headers=HEADERS, timeout=20,
+                     params=dict(latitude=lat, longitude=lon, timezone="auto",
+                                 current="european_aqi,pm2_5,pm10,nitrogen_dioxide,ozone,sulphur_dioxide"))
+    r.raise_for_status()
+    cur = r.json().get("current") or {}
+    return cur if cur.get("european_aqi") is not None else None
+
+
+def gauge_aqi(v, color):
+    r = 38
+    circ = 2 * 3.14159 * r
+    frac = max(0, min(120, v or 0)) / 120
+    return (f'<svg viewBox="0 0 100 100" class="gauge"><circle cx="50" cy="50" r="{r}" fill="none" '
+            f'stroke="#e3e3e3" stroke-width="9"/><circle cx="50" cy="50" r="{r}" fill="none" stroke="{color}" '
+            f'stroke-width="9" stroke-dasharray="{circ * frac:.1f} {circ:.1f}" transform="rotate(-90 50 50)"/></svg>')
 
 
 def c(text, color, bold=False):
@@ -363,6 +391,14 @@ def render_html(obs, day, wx, station, units):
         tile("RAYONNEMENT SOLAIRE", num(obs.get("solarRadiation")), "W/m²", "", gauge_solar(obs.get("solarRadiation")),
              [("MAX AUJOURD'HUI", f"{num((day or {}).get('solarRadiationHigh'), '{:.0f}')} <small>W/m²</small>")]),
     ]
+    air = (wx or {}).get("air")
+    if air:
+        aqi = air["european_aqi"]
+        label, acolor = next((n, c_) for lim, n, c_ in EAQI if aqi <= lim)
+        pol = [("PM2,5", "pm2_5"), ("PM10", "pm10"), ("NO₂", "nitrogen_dioxide"), ("O₃", "ozone"), ("SO₂", "sulphur_dioxide")]
+        tiles.append(tile("QUALITÉ DE L'AIR", num(aqi, "{:.0f}"), "", e(label), gauge_aqi(aqi, acolor),
+                          [(n, f"{num(air.get(k), '{:.0f}')} <small>µg/m³</small>") for n, k in pol]
+                          ).replace('class="tile"', 'class="tile wide"', 1))
 
     days = []
     for i, name in enumerate(fc.get("dayOfWeek") or []):
@@ -411,6 +447,7 @@ background:#7bc043;box-shadow:0 0 0 4px #dff0d0;vertical-align:middle;margin:0 6
 .bar i{{position:absolute;top:-6px;width:20px;height:20px;border-radius:50%;background:#fff;border:2px solid #f0a94a;transform:translateX(-50%)}}
 .tiles{{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;align-content:start}}
 .tile{{background:#fff;border:1px solid #e1e1e1;border-radius:10px;padding:16px 20px;box-shadow:0 1px 3px #0001}}
+.tile.wide{{grid-column:1/-1}}
 .tile h3{{margin:0 0 6px;font-size:15px;letter-spacing:.14em;color:#555}}
 .main{{display:flex;justify-content:space-between;align-items:center;min-height:98px;padding-bottom:10px;border-bottom:1px solid #ddd}}
 .v{{font-size:54px;line-height:1.1}} .v small{{font-size:19px;color:#666;margin-left:6px;vertical-align:top;position:relative;top:6px}}
