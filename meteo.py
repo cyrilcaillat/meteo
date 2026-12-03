@@ -73,31 +73,60 @@ def fetch(station, units):
         wx["air"] = fetch_air(obs["lat"], obs["lon"])
     except (requests.RequestException, KeyError, ValueError):
         wx["air"] = None
+    try:
+        wx["sun"] = fetch_sun(obs["lat"], obs["lon"])
+    except (requests.RequestException, KeyError, ValueError, IndexError):
+        wx["sun"] = None
     return obs, day, wx
 
 
 # Indice européen (EAQI) : bornes hautes, libellé, couleur officielle.
 EAQI = [(20, "Bon", "#50f0e6"), (40, "Correct", "#50ccaa"), (60, "Moyen", "#f0e641"),
         (80, "Médiocre", "#ff5050"), (100, "Mauvais", "#960032"), (10**6, "Très mauvais", "#7d2181")]
+# Pollens (grains/m³) : bornes hautes indicatives, libellé, couleur. Pas de norme officielle commune.
+POLLEN_LEVELS = [(0, "Aucun", "#c8d6e5"), (10, "Faible", "#7bc043"), (50, "Modéré", "#f5b942"),
+                 (200, "Élevé", "#e55039"), (10**9, "Très élevé", "#960032")]
+POLLENS = [("Bouleau", "birch_pollen"), ("Aulne", "alder_pollen"), ("Graminées", "grass_pollen"),
+           ("Armoise", "mugwort_pollen"), ("Ambroisie", "ragweed_pollen"), ("Olivier", "olive_pollen")]
 
 
 def fetch_air(lat, lon):
-    """Qualité de l'air modélisée (CAMS Europe) via Open-Meteo ; None si indisponible."""
+    """Qualité de l'air et pollens modélisés (CAMS Europe) via Open-Meteo ; None si indisponible."""
+    fields = ["european_aqi", "pm2_5", "pm10", "nitrogen_dioxide", "ozone", "sulphur_dioxide"] + [k for _, k in POLLENS]
     r = requests.get("https://air-quality-api.open-meteo.com/v1/air-quality", headers=HEADERS, timeout=20,
-                     params=dict(latitude=lat, longitude=lon, timezone="auto",
-                                 current="european_aqi,pm2_5,pm10,nitrogen_dioxide,ozone,sulphur_dioxide"))
+                     params=dict(latitude=lat, longitude=lon, timezone="auto", current=",".join(fields)))
     r.raise_for_status()
     cur = r.json().get("current") or {}
-    return cur if cur.get("european_aqi") is not None else None
+    return cur or None
 
 
-def gauge_aqi(v, color):
+def fetch_sun(lat, lon):
+    """Ensoleillement prévu (aujourd'hui, hier, demain) et durée du jour, en secondes."""
+    r = requests.get("https://api.open-meteo.com/v1/forecast", headers=HEADERS, timeout=20,
+                     params=dict(latitude=lat, longitude=lon, timezone="auto", past_days=1, forecast_days=2,
+                                 daily="sunshine_duration,daylight_duration"))
+    r.raise_for_status()
+    d = r.json()["daily"]
+    return dict(sunshine=d["sunshine_duration"][1], daylight=d["daylight_duration"][1],
+                sunshine_next=d["sunshine_duration"][2], daylight_prev=d["daylight_duration"][0])
+
+
+def hours(seconds):
+    m = int(round(seconds / 60))
+    return f"{m // 60} h {m % 60:02d}"
+
+
+def gauge_ring(frac, color):
     r = 38
     circ = 2 * 3.14159 * r
-    frac = max(0, min(120, v or 0)) / 120
+    frac = max(0, min(1, frac))
     return (f'<svg viewBox="0 0 100 100" class="gauge"><circle cx="50" cy="50" r="{r}" fill="none" '
             f'stroke="#e3e3e3" stroke-width="9"/><circle cx="50" cy="50" r="{r}" fill="none" stroke="{color}" '
             f'stroke-width="9" stroke-dasharray="{circ * frac:.1f} {circ:.1f}" transform="rotate(-90 50 50)"/></svg>')
+
+
+def gauge_aqi(v, color):
+    return gauge_ring((v or 0) / 120, color)
 
 
 def c(text, color, bold=False):
@@ -391,14 +420,30 @@ def render_html(obs, day, wx, station, units):
         tile("RAYONNEMENT SOLAIRE", num(obs.get("solarRadiation")), "W/m²", "", gauge_solar(obs.get("solarRadiation")),
              [("MAX AUJOURD'HUI", f"{num((day or {}).get('solarRadiationHigh'), '{:.0f}')} <small>W/m²</small>")]),
     ]
-    air = (wx or {}).get("air")
-    if air:
+    air = (wx or {}).get("air") or {}
+    if air.get("european_aqi") is not None:
         aqi = air["european_aqi"]
         label, acolor = next((n, c_) for lim, n, c_ in EAQI if aqi <= lim)
         pol = [("PM2,5", "pm2_5"), ("PM10", "pm10"), ("NO₂", "nitrogen_dioxide"), ("O₃", "ozone"), ("SO₂", "sulphur_dioxide")]
         tiles.append(tile("QUALITÉ DE L'AIR", num(aqi, "{:.0f}"), "", e(label), gauge_aqi(aqi, acolor),
-                          [(n, f"{num(air.get(k), '{:.0f}')} <small>µg/m³</small>") for n, k in pol]
-                          ).replace('class="tile"', 'class="tile wide"', 1))
+                          [(n, f"{num(air.get(k), '{:.0f}')} <small>µg/m³</small>") for n, k in pol]))
+
+    counts = [(n, air[k]) for n, k in POLLENS if air.get(k) is not None]
+    if counts:
+        top = sorted(counts, key=lambda x: -x[1])
+        level, pcolor = next((n, c_) for lim, n, c_ in POLLEN_LEVELS if top[0][1] <= lim)
+        tiles.append(tile("POLLENS", e(level), "", e(top[0][0]) if top[0][1] > 0 else "",
+                          gauge_ring(min(top[0][1], 200) / 200, pcolor),
+                          [(n, f"{num(v, '{:.0f}')} <small>gr/m³</small>") for n, v in top[:3]]))
+
+    sun_data = (wx or {}).get("sun")
+    if sun_data:
+        sh, dl = sun_data["sunshine"], sun_data["daylight"]
+        gain = round((dl - sun_data["daylight_prev"]) / 60)
+        tiles.append(tile("ENSOLEILLEMENT", hours(sh), "", "Prévu aujourd'hui",
+                          gauge_ring(sh / dl if dl else 0, "#f5b942"),
+                          [("DURÉE DU JOUR", f"{hours(dl)}"), ("VS HIER", f"{gain:+d} <small>min</small>"),
+                           ("DEMAIN", hours(sun_data["sunshine_next"]))]))
 
     days = []
     for i, name in enumerate(fc.get("dayOfWeek") or []):
@@ -447,12 +492,11 @@ background:#7bc043;box-shadow:0 0 0 4px #dff0d0;vertical-align:middle;margin:0 6
 .bar i{{position:absolute;top:-6px;width:20px;height:20px;border-radius:50%;background:#fff;border:2px solid #f0a94a;transform:translateX(-50%)}}
 .tiles{{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;align-content:start}}
 .tile{{background:#fff;border:1px solid #e1e1e1;border-radius:10px;padding:16px 20px;box-shadow:0 1px 3px #0001}}
-.tile.wide{{grid-column:1/-1}}
 .tile h3{{margin:0 0 6px;font-size:15px;letter-spacing:.14em;color:#555}}
 .main{{display:flex;justify-content:space-between;align-items:center;min-height:98px;padding-bottom:10px;border-bottom:1px solid #ddd}}
 .v{{font-size:54px;line-height:1.1}} .v small{{font-size:19px;color:#666;margin-left:6px;vertical-align:top;position:relative;top:6px}}
 .sub{{font-size:19px;color:#555}} .gauge{{width:92px;height:92px}}
-.rows{{display:flex;justify-content:space-between;gap:12px;margin-top:10px}}
+.rows{{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 12px;margin-top:10px}}
 .rows .lbl{{display:block;font-size:12px;letter-spacing:.1em;color:#666}} .rows .val{{font-size:24px}} .rows small{{font-size:15px;color:#666}}
 .fc{{padding:16px 40px 0}} .fc h3{{margin:0 0 8px;font-size:15px;letter-spacing:.14em;color:#555}}
 .days{{display:grid;grid-template-columns:repeat(15,1fr);gap:8px}}
