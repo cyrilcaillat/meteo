@@ -7,6 +7,6 @@ Page météo d'une station Weather Underground (PWS), dans le style de la page `
 - `deploy/meteo.service` : unité systemd (`/etc/systemd/system/`).
 - `deploy/index.php` : relais PHP pour Apache (utilise la copie disque si le service est arrêté).
 
-La clé API publique est extraite à l'exécution de la page Wunderground.
+Les mesures viennent de la station Wunderground (la clé API publique est extraite à l'exécution de la page). Les prévisions à 16 jours, les conditions actuelles, la tendance de pression et la pluie sur 24 h viennent d'[Open-Meteo](https://open-meteo.com) (gratuit, sans clé, usage non commercial) ; la phase de lune est calculée localement.
 
 Installation : `meteo.py` et `meteo.conf` dans `/opt/meteo`, puis `systemctl enable --now meteo`.
